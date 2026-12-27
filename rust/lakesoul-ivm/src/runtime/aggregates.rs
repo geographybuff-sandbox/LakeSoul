@@ -1055,6 +1055,70 @@ fn sum_count_avg_expression(
     format!("case when {nonnull_expr} > 0 then {division} else null end")
 }
 
+/// Whether the AVG of a SumCountView has to be recomputed from the source rows
+/// instead of being derived from the maintained `sum_v`.
+///
+/// DataFusion averages integers as DOUBLE rows.  A BIGINT `sum_v` can overflow
+/// and skips the rounding of each row.  Narrower integers, floats and decimals
+/// stay incremental.
+fn avg_needs_source_rows(view: &SumCountView) -> Result<bool> {
+    if !view.average {
+        return Ok(false);
+    }
+    let value_type = match (&view.value_expr, &view.value_column) {
+        (Some(expression), _) => expression_type(&view.source.schema, expression)?.0,
+        (None, Some(column)) => field_type(&view.source.schema, column)?,
+        (None, None) => return Ok(false),
+    };
+    Ok(matches!(value_type, DataType::Int64 | DataType::UInt64))
+}
+
+/// The AVG of a group aggregated from its source rows.  Integers are averaged
+/// as DOUBLE rows, like in a plain `SELECT`; other types divide `sum_expr`.
+fn avg_from_rows_expression(
+    mv_schema: &Schema,
+    value: Option<&str>,
+    aggregate_filter: &str,
+    sum_expr: &str,
+    nonnull_expr: &str,
+) -> String {
+    match value {
+        Some(value) if integer_sum_column(mv_schema) => {
+            format!("avg(cast({value} as double)){aggregate_filter}")
+        }
+        _ => sum_count_avg_expression(mv_schema, sum_expr, nonnull_expr),
+    }
+}
+
+/// The dividend of an AVG over rows that still carry retraction markers.
+/// Integers are rounded to DOUBLE like in a plain `SELECT`, then added as
+/// decimals: a DOUBLE sum could lose small rows when a large one is deleted.
+/// Other types divide `sum_expr`.
+fn signed_avg_dividend(
+    view: &SumCountView,
+    value: Option<&str>,
+    aggregate_filter: &str,
+    sum_expr: &str,
+) -> String {
+    match value {
+        Some(value) if integer_sum_column(&view.mv.schema) => {
+            let retract = source_retract_condition("src", change_column(&view.source));
+            // DataFusion ignores casts in column names, so the shape has to
+            // differ from the signed `sum_v` expression.
+            format!(
+                "sum(cast(cast({value} as double) as decimal(38,0)) * case when {retract} then -1 else 1 end){aggregate_filter}"
+            )
+        }
+        _ => sum_expr.to_string(),
+    }
+}
+
+fn integer_sum_column(mv_schema: &Schema) -> bool {
+    mv_schema
+        .field_with_name(IVM_SUM_COLUMN)
+        .is_ok_and(|field| field.data_type().is_integer())
+}
+
 /// The SQL type name of a decimal accumulator.
 fn decimal_sum_sql_type(data_type: &DataType) -> Option<String> {
     match data_type {
@@ -1500,12 +1564,16 @@ fn validate_sum_count_view(view: &SumCountView) -> Result<()> {
 /// SQL for one `SUM`/`COUNT` refresh window: a `delete` part (the previous
 /// accumulator of changed groups) unioned with an `insert` part (the new
 /// accumulator). Keys already written for this epoch are skipped.
+///
+/// `recompute` re-aggregates the affected groups from `src` instead of adding
+/// the delta to the previous accumulator.
 fn sum_count_refresh_sql(
     view: &SumCountView,
     keyed: bool,
     epoch: i64,
     changelog: bool,
     active_keyed: bool,
+    recompute: bool,
 ) -> String {
     let keys = quoted_list(&view.group_keys);
     let aggregate_filter = view
@@ -1525,10 +1593,12 @@ fn sum_count_refresh_sql(
         Some(value) => format!("count({value}){aggregate_filter}"),
         None => "count(1)".to_string(),
     };
-    if let Some(having) = view.having.as_deref() {
-        // The HAVING predicate may have kept groups out of the MV, so the
-        // delta alone cannot produce their totals: recompute the affected
-        // groups from the (pruned) current source.
+    if recompute {
+        // The HAVING predicate may have kept groups out of the MV, and some
+        // AVGs cannot be derived from `sum_v`, so the delta alone cannot
+        // produce the new values: recompute the affected groups from the
+        // (pruned) current source.
+        let having = view.having.as_deref().unwrap_or("true");
         let (group_sum, group_count, group_nonnull) = if keyed {
             (
                 sum_expr.clone(),
@@ -1544,6 +1614,26 @@ fn sum_count_refresh_sql(
                 change_column(&view.source),
             );
             (signed_sum, signed_count, signed_nonnull)
+        };
+        let group_avg = if keyed {
+            avg_from_rows_expression(
+                &view.mv.schema,
+                value.as_deref(),
+                &aggregate_filter,
+                &group_sum,
+                &group_nonnull,
+            )
+        } else {
+            sum_count_avg_expression(
+                &view.mv.schema,
+                &signed_avg_dividend(
+                    view,
+                    value.as_deref(),
+                    &aggregate_filter,
+                    &group_sum,
+                ),
+                &group_nonnull,
+            )
         };
         let affected_match = key_join_condition_null_safe("src", "a", &view.group_keys);
         let src_from = if keyed {
@@ -1569,10 +1659,7 @@ fn sum_count_refresh_sql(
         let already_match = key_join_condition_null_safe("a", "p", &view.group_keys);
         let avg = quote_ident(IVM_AVG_COLUMN);
         let avg_group = if view.average {
-            format!(
-                ", {} as {avg}",
-                sum_count_avg_expression(&view.mv.schema, &group_sum, &group_nonnull)
-            )
+            format!(", {group_avg} as {avg}")
         } else {
             String::new()
         };
@@ -1782,6 +1869,11 @@ fn sum_count_refresh_sql(
 
 /// SQL for a full `SUM`/`COUNT` rebuild.
 fn sum_count_rebuild_sql(view: &SumCountView, keyed: bool, epoch: i64) -> String {
+    let aggregate_filter = view
+        .aggregate_filter
+        .as_deref()
+        .map(|filter| format!(" filter (where {filter})"))
+        .unwrap_or_default();
     if !keyed {
         // Append-only CDC sources keep every marker in `src`, so the rebuild
         // aggregates them with their sign and keeps the net-positive groups.
@@ -1798,19 +1890,30 @@ fn sum_count_rebuild_sql(view: &SumCountView, keyed: bool, epoch: i64) -> String
         );
         let plain_where = filter_where(view.filter.as_deref());
         let avg = quote_ident(IVM_AVG_COLUMN);
-        let avg_rebuild = if view.average {
-            format!(
-                ", {} as {avg}",
-                sum_count_avg_expression(&view.mv.schema, "dsum", "nonnull")
+        let (avg_sum, avg_rebuild) = if view.average {
+            (
+                format!(
+                    ", {} as davgsum",
+                    signed_avg_dividend(
+                        view,
+                        value.as_deref(),
+                        &aggregate_filter,
+                        &signed_sum
+                    )
+                ),
+                format!(
+                    ", {} as {avg}",
+                    sum_count_avg_expression(&view.mv.schema, "davgsum", "nonnull")
+                ),
             )
         } else {
-            String::new()
+            (String::new(), String::new())
         };
         let rebuild = format!(
             "select {key_select}case when nonnull > 0 then dsum else null end as {}, \
                     dcount as {}, nonnull as {}{avg_rebuild}, 'insert' as \"rowKinds\", {epoch} as \"__ivm_epoch\" \
              from (select {key_select}{signed_sum} as dsum, {signed_count} as dcount, \
-                          {signed_nonnull} as nonnull \
+                          {signed_nonnull} as nonnull{avg_sum} \
                    from src{plain_where}{group_by}) \
              where dcount > 0",
             quote_ident(IVM_SUM_COLUMN),
@@ -1822,11 +1925,6 @@ fn sum_count_rebuild_sql(view: &SumCountView, keyed: bool, epoch: i64) -> String
             None => rebuild,
         };
     }
-    let aggregate_filter = view
-        .aggregate_filter
-        .as_deref()
-        .map(|filter| format!(" filter (where {filter})"))
-        .unwrap_or_default();
     let key_select = key_select(&view.group_keys);
     let group_by = group_by_clause(&view.group_keys);
     let value = sum_count_value_sql(view);
@@ -1849,7 +1947,13 @@ fn sum_count_rebuild_sql(view: &SumCountView, keyed: bool, epoch: i64) -> String
     let avg_rebuild = if view.average {
         format!(
             ", {} as {avg}",
-            sum_count_avg_expression(&view.mv.schema, &sum_expr, &nonnull_expr)
+            avg_from_rows_expression(
+                &view.mv.schema,
+                value.as_deref(),
+                &aggregate_filter,
+                &sum_expr,
+                &nonnull_expr,
+            )
         )
     } else {
         String::new()
@@ -1881,8 +1985,9 @@ fn sum_count_rebuild_sql(view: &SumCountView, keyed: bool, epoch: i64) -> String
 ///   (`dsum`, `dcount`, ...), which would make unqualified references
 ///   ambiguous.
 ///
-/// Views outside this contract fall back to affected-group recomputation,
-/// which re-aggregates the current source rows in the declared SQL type.
+/// Views outside this contract, and the AVGs of [`avg_needs_source_rows`],
+/// fall back to affected-group recomputation, which re-aggregates the current
+/// source rows in the declared SQL type.
 fn sum_count_having_state_eligible(view: &SumCountView) -> bool {
     if view.having.is_none()
         || view.group_keys.is_empty()
@@ -2208,7 +2313,13 @@ fn grouping_sets_aggregates(view: &GroupingSetsView) -> (String, String, String)
         Some(value) => format!("count({value}){aggregate_filter}"),
         None => "count(1)".to_string(),
     };
-    let avg_expr = sum_count_avg_expression(&view.mv.schema, &sum_expr, &nonnull_expr);
+    let avg_expr = avg_from_rows_expression(
+        &view.mv.schema,
+        value.as_deref(),
+        &aggregate_filter,
+        &sum_expr,
+        &nonnull_expr,
+    );
     (sum_expr, nonnull_expr, avg_expr)
 }
 
@@ -2673,7 +2784,8 @@ impl IvmRuntime {
         if window.added_files.is_empty() {
             return Ok(None);
         }
-        let having_state = if sum_count_having_state_eligible(view) {
+        let avg_from_rows = avg_needs_source_rows(view)?;
+        let having_state = if !avg_from_rows && sum_count_having_state_eligible(view) {
             let state = self.ensure_sum_count_state(view).await?;
             if state.current_files(&self.client).await?.is_empty()
                 && !view.mv.current_files(&self.client).await?.is_empty()
@@ -2887,7 +2999,7 @@ impl IvmRuntime {
                 ..view.clone()
             };
             let state_sql =
-                sum_count_refresh_sql(&state_view, keyed, epoch, changelog, true);
+                sum_count_refresh_sql(&state_view, keyed, epoch, changelog, true, false);
             let state_ops = context.sql(&state_sql).await?;
             let state_ops =
                 collapse_update_delta(&self.metadata, &context, state, state_ops).await?;
@@ -2977,8 +3089,16 @@ impl IvmRuntime {
         if keyed && !changelog {
             context.register_table("old", old_frame.into_view())?;
         }
-        if view.having.is_some() {
-            let src = self.current_table_frame(&context, &view.source)?;
+        let recompute = view.having.is_some() || avg_from_rows;
+        if recompute {
+            let src = if keyed {
+                self.current_table_frame(&context, &view.source)?
+            } else {
+                // The signed aggregation needs the retraction markers, which
+                // a logical read drops.
+                let groups = view.source.current_groups(&self.client).await?;
+                self.groups_table_frame(&context, &view.source, groups)?
+            };
             let src = project_group_keys_frame(
                 &context,
                 src,
@@ -3014,7 +3134,8 @@ impl IvmRuntime {
         };
         context.register_table("mv", mv.into_view())?;
         crate::runtime::trace_rss("sum_count mv_frame");
-        let sql = sum_count_refresh_sql(view, keyed, epoch, changelog, active_keyed);
+        let sql =
+            sum_count_refresh_sql(view, keyed, epoch, changelog, active_keyed, recompute);
         let frame = context.sql(&sql).await?;
         let frame =
             collapse_update_delta(&self.metadata, &context, &view.mv, frame).await?;
@@ -3416,13 +3537,14 @@ impl IvmRuntime {
         let generation = self.metadata.bump_generation(&view.view_id).await?;
         self.metadata.delete_cursors(&view.view_id).await?;
         view.mv.truncate(&self.client).await?;
-        let having_state = if sum_count_having_state_eligible(view) {
-            let state = self.ensure_sum_count_state(view).await?;
-            state.truncate(&self.client).await?;
-            Some(state)
-        } else {
-            None
-        };
+        let having_state =
+            if !avg_needs_source_rows(view)? && sum_count_having_state_eligible(view) {
+                let state = self.ensure_sum_count_state(view).await?;
+                state.truncate(&self.client).await?;
+                Some(state)
+            } else {
+                None
+            };
 
         let baseline = self.source_baseline(&view.source).await?;
         let mv_versions_before =

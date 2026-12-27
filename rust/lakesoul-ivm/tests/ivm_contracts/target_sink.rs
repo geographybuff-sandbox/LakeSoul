@@ -2677,3 +2677,172 @@ async fn wide_decimal_avg_uses_a_wider_accumulator() {
     executor.execute(&ma_statement).await.unwrap();
     assert_eq!(read_decimal(runtime, &multi_target).await, expected_ma);
 }
+
+/// `(k, v, op)` rows of one append.
+type AverageRow = (i64, &'static str, &'static str);
+/// The value type, the aggregates and one append per refresh.
+type AverageCase<'a> = (DataType, &'a str, [&'a [AverageRow]; 3]);
+
+/// Compare each view with a fresh SELECT after a first load and two refreshes,
+/// which have to stay incremental.
+async fn assert_matches_a_fresh_select(cases: &[AverageCase<'_>]) {
+    let runtime = IvmRuntime::from_env().await.unwrap();
+    runtime.init_schema().await.unwrap();
+    let executor = IvmSqlExecutor::new(runtime);
+    let runtime = executor.runtime();
+    let dir = tempdir().unwrap();
+    for (value_type, aggregates, steps) in cases {
+        let tag = uuid::Uuid::new_v4().simple().to_string();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("g", DataType::Utf8, false),
+            Field::new("v", value_type.clone(), false),
+            Field::new(CHANGE, DataType::Utf8, false),
+        ]));
+        let source = runtime
+            .create_table(
+                IvmTableOptions::new(
+                    format!("ivm_fresh_src_{tag}"),
+                    table_path(&dir, &format!("src_{tag}")),
+                    schema.clone(),
+                )
+                .with_primary_keys(vec!["k".to_string()])
+                .with_cdc_column(CHANGE),
+            )
+            .await
+            .unwrap();
+        let query = format!(
+            "SELECT g, {aggregates} FROM {} GROUP BY g",
+            source.table_name
+        );
+        let context = SessionContext::new();
+        context
+            .register_table(
+                source.table_name.as_str(),
+                Arc::new(runtime.table_provider(&source)),
+            )
+            .unwrap();
+        // The target has the columns of the SELECT.
+        let selected = context
+            .sql(&query)
+            .await
+            .unwrap()
+            .schema()
+            .as_arrow()
+            .clone();
+        let mut fields = selected
+            .fields()
+            .iter()
+            .map(|field| {
+                let nullable = field.name() != "g";
+                Field::new(field.name(), field.data_type().clone(), nullable)
+            })
+            .collect::<Vec<_>>();
+        fields.push(Field::new(IVM_ROW_KINDS_COLUMN, DataType::Utf8, false));
+        fields.push(Field::new(IVM_EPOCH_COLUMN, DataType::Int64, false));
+        let target = runtime
+            .create_table(
+                IvmTableOptions::new(
+                    format!("ivm_fresh_target_{tag}"),
+                    table_path(&dir, &format!("target_{tag}")),
+                    Arc::new(Schema::new(fields)),
+                )
+                .with_primary_keys(vec!["g".to_string()]),
+            )
+            .await
+            .unwrap();
+        let columns = selected
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        for (step, rows) in steps.iter().enumerate() {
+            let values = StringArray::from_iter_values(rows.iter().map(|row| row.1));
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(rows.iter().map(|row| row.0))),
+                    Arc::new(StringArray::from_iter_values(rows.iter().map(|_| "a"))),
+                    arrow::compute::cast(&values, value_type).unwrap(),
+                    Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.2))),
+                ],
+            )
+            .unwrap();
+            source.append_batch(runtime.client(), batch).await.unwrap();
+            let label = format!("{aggregates} over {value_type}, step {step}");
+            let statement = format!("INSERT INTO {} {query}", target.table_name);
+            let action = executor.execute(&statement).await.unwrap().action;
+            let expected_action = if step == 0 {
+                "bootstrap"
+            } else {
+                "incremental"
+            };
+            assert_eq!(action.label(), expected_action, "{label}");
+
+            let context = SessionContext::new();
+            for table in [&source, &target] {
+                context
+                    .register_table(
+                        table.table_name.as_str(),
+                        Arc::new(runtime.table_provider(table)),
+                    )
+                    .unwrap();
+            }
+            let read = async |sql: String| {
+                let batches = context.sql(&sql).await.unwrap().collect().await.unwrap();
+                arrow::util::pretty::pretty_format_batches(&batches)
+                    .unwrap()
+                    .to_string()
+            };
+            let maintained =
+                read(format!("SELECT {columns} FROM {}", target.table_name)).await;
+            let fresh = read(format!("SELECT {columns} FROM ({query})")).await;
+            assert_eq!(maintained, fresh, "{label}");
+            assert!(maintained.contains("| a "), "{label}: no group a");
+        }
+    }
+}
+
+/// A lone AVG has no COUNTs beside it, so it stays on the SumCount path (#1551).
+#[test_log::test(tokio::test)]
+async fn lone_bigint_avg_matches_a_fresh_select() {
+    let two_pow_62 = "4611686018427387904";
+    let two_pow_53 = "9007199254740992";
+    assert_matches_a_fresh_select(&[
+        // The BIGINT sum of the large values overflows.
+        (
+            DataType::Int64,
+            "AVG(v) AS a",
+            [
+                &[(1, two_pow_62, "insert")],
+                &[(2, two_pow_62, "insert")],
+                &[(1, two_pow_62, "delete")],
+            ],
+        ),
+        // The cast rounds the first value before it is averaged.
+        (
+            DataType::Int64,
+            "AVG(CAST(v AS DOUBLE)) AS a",
+            [
+                &[
+                    (1, "9007199254740993", "insert"),
+                    (2, "-9007199254740992", "insert"),
+                ],
+                &[(3, "2", "insert")],
+                &[(2, "-9007199254740992", "delete")],
+            ],
+        ),
+        // The small value survives the delete of a large one.
+        (
+            DataType::Int64,
+            "AVG(v) AS a",
+            [
+                &[(1, two_pow_53, "insert"), (2, "1", "insert")],
+                &[(1, two_pow_53, "delete")],
+                &[(3, "7", "insert")],
+            ],
+        ),
+    ])
+    .await;
+}
