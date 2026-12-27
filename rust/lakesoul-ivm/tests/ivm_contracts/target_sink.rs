@@ -2846,3 +2846,32 @@ async fn lone_bigint_avg_matches_a_fresh_select() {
     ])
     .await;
 }
+
+/// A decimal averages as a decimal, so AVG has to keep an explicit DOUBLE cast,
+/// also beside a SUM or COUNT of the same column.
+#[test_log::test(tokio::test)]
+async fn decimal_avg_keeps_an_explicit_double_cast() {
+    let ten_pow_20 = "100000000000000000000";
+    let thirds: [&[AverageRow]; 3] = [
+        &[(1, "1", "insert"), (2, "1", "insert")],
+        &[(3, "2", "insert")],
+        &[(1, "1", "delete")],
+    ];
+    let large_delete: [&[AverageRow]; 3] = [
+        &[(1, ten_pow_20, "insert"), (2, "1", "insert")],
+        &[(1, ten_pow_20, "delete")],
+        &[(3, "7", "insert")],
+    ];
+    let average = "AVG(CAST(v AS DOUBLE)) AS a";
+    let with_sum = "SUM(CAST(v AS DOUBLE)) AS s, AVG(CAST(v AS DOUBLE)) AS a";
+    let with_count = "AVG(CAST(v AS DOUBLE)) AS a, COUNT(v) AS p";
+    let narrow = DataType::Decimal128(10, 2);
+    let wide = DataType::Decimal128(30, 2);
+    assert_matches_a_fresh_select(&[
+        (narrow.clone(), average, thirds),
+        (narrow.clone(), with_sum, thirds),
+        (narrow, with_count, thirds),
+        (wide, average, large_delete),
+    ])
+    .await;
+}

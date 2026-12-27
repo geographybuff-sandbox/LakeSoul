@@ -3101,20 +3101,23 @@ fn recompute_refresh_sql_with_lookup(
             "src{prefix} and exists (select 1 from affected a where {affected_match})"
         )
     };
-    let active_match = key_join_condition_null_safe("a", "s", parts.group_keys);
-    let already_match = key_join_condition_null_safe("a", "p", parts.group_keys);
+    // `active` and `group_now` carry the aggregate columns, which the select
+    // list names: an alias like `s` would hide behind a column `s`.
+    let (stored, now) = ("__ivm_stored", "__ivm_now");
+    let active_match = key_join_condition_null_safe("a", stored, parts.group_keys);
+    let already_match = key_join_condition_null_safe("a", now, parts.group_keys);
     // Groups whose recomputed aggregates equal the stored ones keep their
     // MV row untouched (no delete + reinsert churn when a global lookup
     // re-evaluates every group).  The lookup column is excluded from the
     // comparison: it is refreshed from the lookup table on every pass and
     // never read back from the MV.
-    let retained_keys_match = key_join_condition_null_safe("s", "p", parts.group_keys);
+    let retained_keys_match = key_join_condition_null_safe(stored, now, parts.group_keys);
     let lookup_column = parts.lookup.as_ref().map(|lookup| lookup.column);
     let mut values_match = parts
         .aggregate_columns()
         .iter()
         .filter(|column| Some(column.as_str()) != lookup_column)
-        .map(|column| format!("(s.{column} is not distinct from p.{column})"))
+        .map(|column| format!("({stored}.{column} is not distinct from {now}.{column})"))
         .collect::<Vec<_>>();
     if let Some(having) = &parts.having {
         values_match.push(format!("({having})"));
@@ -3164,20 +3167,20 @@ fn recompute_refresh_sql_with_lookup(
          group_now as ({group_now}), \
          already as (select distinct {keys} from mv where \"rowKinds\" = 'insert' and \"__ivm_epoch\" = {epoch}), \
          active as (select * from mv where \"rowKinds\" = 'insert' and \"__ivm_epoch\" <> {epoch}), \
-         retained as (select distinct {keys} from active s where exists (select 1 from group_now p where {retained_match})), \
+         retained as (select distinct {keys} from active {stored} where exists (select 1 from group_now {now} where {retained_match})), \
          deletes as (select {keys}, {columns}, 'delete' as \"rowKinds\", {epoch} as \"__ivm_epoch\" \
-                     from active s \
+                     from active {stored} \
                      where exists (select 1 from affected a where {active_match}) \
                        and not exists (select 1 from retained r where {retained_s_match})), \
          inserts as (select {keys}, {columns}, 'insert' as \"rowKinds\", {epoch} as \"__ivm_epoch\" \
-                     from group_now p \
+                     from group_now {now} \
                      where not exists (select 1 from already a where {already_match}) \
                        and not exists (select 1 from retained r where {retained_p_match}){having}) \
          select * from deletes union all select * from inserts \
          order by {order}, \"rowKinds\"",
         order = quoted_list(&refresh_order_columns(parts.mv, parts.group_keys)),
-        retained_s_match = key_join_condition_null_safe("r", "s", parts.group_keys),
-        retained_p_match = key_join_condition_null_safe("r", "p", parts.group_keys),
+        retained_s_match = key_join_condition_null_safe("r", stored, parts.group_keys),
+        retained_p_match = key_join_condition_null_safe("r", now, parts.group_keys),
     )
 }
 
