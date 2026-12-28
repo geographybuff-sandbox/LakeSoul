@@ -1,0 +1,49 @@
+name: probe-1551
+on:
+  push:
+    branches: [probe-1551]
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-Awarnings -C link-arg=-fuse-ld=lld"
+      LAKESOUL_PG_URL: "jdbc:postgresql://127.0.0.1:5432/lakesoul_test?stringtype=unspecified"
+      LAKESOUL_PG_USERNAME: lakesoul_test
+      LAKESOUL_PG_PASSWORD: lakesoul_test
+      RUST_LOG: error
+      TZ: UTC
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: lakesoul_test
+          POSTGRES_USER: lakesoul_test
+          POSTGRES_DB: lakesoul_test
+        options: --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 5
+        ports: ["5432:5432"]
+    steps:
+      - uses: actions/checkout@v5
+        with: { fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@master
+        with: { toolchain: stable, components: "rustfmt, clippy" }
+      - uses: ./.github/actions/setup-flatc
+      - uses: ./.github/actions/setup-protoc
+      - run: sudo apt-get update && sudo apt-get install -y lld postgresql-client-16
+      - run: ./script/meta_init_for_local_test.sh -j 1
+      - name: Free disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc; df -h /
+      - name: new tests on the fix
+        run: bash .github/new_tests.sh fix 89d7400fb1068eb0ddbad64d6e61d36ea38d4a58 20
+      - name: clippy
+        run: cargo clippy --profile test-fast --no-deps --all-features -p lakesoul-ivm -- -D warnings
+      - name: views created by main
+        run: bash .github/probe.sh main d5bc1cb6d844e91640d861837c3c16e2681140df a create
+      - name: fix probe
+        run: STEPS=1 COST=1 bash .github/probe.sh fix 89d7400fb1068eb0ddbad64d6e61d36ea38d4a58 a run
+      - name: new tests and steps on main
+        run: |
+          bash .github/new_tests.sh main d5bc1cb6d844e91640d861837c3c16e2681140df 1
+          STEPS=1 COST=1 bash .github/probe.sh main d5bc1cb6d844e91640d861837c3c16e2681140df b create
