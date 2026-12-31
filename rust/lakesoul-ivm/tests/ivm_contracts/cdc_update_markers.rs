@@ -687,6 +687,26 @@ async fn append_source_rebuild_accepts_any_group_key_name() {
             .rebuild_sum_count(&view)
             .await
             .unwrap_or_else(|err| panic!("group key {key}: {err}"));
+        runtime.refresh_sum_count(&view).await.unwrap();
+        source
+            .append_batch(
+                runtime.client(),
+                RecordBatch::try_new(
+                    source.schema.clone(),
+                    vec![
+                        Arc::new(StringArray::from(vec!["b"])),
+                        Arc::new(Int64Array::from(vec![0])),
+                        Arc::new(StringArray::from(vec!["insert"])),
+                    ],
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        runtime
+            .refresh_sum_count(&view)
+            .await
+            .unwrap_or_else(|err| panic!("REFRESH {key}: {err}"));
 
         let mut rows = Vec::new();
         for batch in mv.read_current(runtime.client()).await.unwrap() {
