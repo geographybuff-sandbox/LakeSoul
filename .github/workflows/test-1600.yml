@@ -1,0 +1,92 @@
+name: test-1600
+on:
+  push:
+    branches: [test/1600-ivm]
+permissions:
+  contents: read
+env:
+  FIX: f369700c31f52a6f86397486ad7e36dc3c6d0332
+  PREV: ead678f8b2663b6044868fc6211ad2b01b28b3df
+  BASE: a7b2d19cc58951828fdbbfad283de0c0c7cee9e4
+  CARGO_INCREMENTAL: "0"
+  RUSTFLAGS: "-Awarnings -C link-arg=-fuse-ld=lld"
+  LAKESOUL_PG_URL: "jdbc:postgresql://127.0.0.1:5432/lakesoul_test?stringtype=unspecified"
+  LAKESOUL_PG_USERNAME: lakesoul_test
+  LAKESOUL_PG_PASSWORD: lakesoul_test
+  TZ: UTC
+  T: "cargo test --profile test-fast -p lakesoul-ivm --all-features"
+jobs:
+  ivm:
+    name: ${{ matrix.job }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [branch, base, new-tests-on-base-source, new-tests-on-previous-commit-source]
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: lakesoul_test
+          POSTGRES_USER: lakesoul_test
+          POSTGRES_DB: lakesoul_test
+        options: >-
+          --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 5
+        ports: ["5432:5432"]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-flatc
+      - uses: ./.github/actions/setup-protoc
+      - name: Tools
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          sudo apt-get update -q && sudo apt-get install -yq lld postgresql-client-16
+          command -v ld.lld || sudo ln -s "$(command -v lld)" /usr/local/bin/ld.lld
+          rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable
+      - name: Select the source
+        run: |
+          case "${{ matrix.job }}" in
+            branch) git checkout -q $FIX ;;
+            base) git checkout -q $BASE ;;
+            new-tests-on-base-source) git checkout -q $FIX && git checkout $BASE -- rust/lakesoul-ivm/src ;;
+            *) git checkout -q $FIX && git checkout $PREV -- rust/lakesoul-ivm/src ;;
+          esac
+          git status --short; git rev-parse HEAD
+          . /etc/os-release; echo "$PRETTY_NAME"; rustc --version; protoc --version; df -h /
+          ./script/meta_init_for_local_test.sh -j 1 > /tmp/init.log 2>&1 || { tail -30 /tmp/init.log; exit 1; }
+          psql "postgresql://lakesoul_test:lakesoul_test@127.0.0.1:5432/lakesoul_test" -tc "show server_version"
+      - name: Build
+        run: $T --lib --test ivm_contracts --no-run
+      - name: Two new tests and the row scalar test, 5 runs
+        if: matrix.job == 'branch'
+        run: |
+          for i in 1 2 3 4 5; do
+            $T --test ivm_contracts -- --test-threads=1 may_be_named_like_internal row_scalar_retracts_with_a_primary_key_named_m
+          done
+      - name: The new tests must fail here
+        if: startsWith(matrix.job, 'new-tests')
+        run: |
+          set +e
+          $T --test ivm_contracts -- --test-threads=1 may_be_named_like_internal row_scalar_retracts_with_a_primary_key_named_m > /tmp/proof.log 2>&1
+          rc=$?
+          grep -E "^(test |[a-z0-9_ ,]+(keyed source|group) |test result)" /tmp/proof.log | cut -c1-260
+          echo "== tail"; tail -40 /tmp/proof.log | cut -c1-400
+          echo "exit code $rc"; test $rc -eq 101
+      - name: Unit tests
+        if: ${{ !startsWith(matrix.job, 'new-tests') && !cancelled() }}
+        run: $T --lib
+      - name: All ivm_contracts
+        if: ${{ !startsWith(matrix.job, 'new-tests') && !cancelled() }}
+        run: $T --test ivm_contracts -- --test-threads=1
+      - name: Format and clippy
+        if: ${{ matrix.job == 'branch' && !cancelled() }}
+        run: |
+          (cd rust && cargo fmt --all -- --check) || cargo fmt --all -- --check
+          cargo clippy --profile test-fast --no-deps --all-features -p lakesoul-ivm -- -D warnings
