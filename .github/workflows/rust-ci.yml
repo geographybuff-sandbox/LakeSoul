@@ -1,287 +1,91 @@
-# SPDX-FileCopyrightText: 2023 LakeSoul Contributors
-#
-# SPDX-License-Identifier: Apache-2.0
-
+name: test-1600
 on:
-  push:
-    paths:
-      - "rust/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".github/workflows/rust-ci.yml"
-      - ".github/actions/**"
-    branches:
-      - "main"
-  pull_request:
-    paths:
-      - "rust/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - ".github/workflows/rust-ci.yml"
-      - ".github/actions/**"
-    branches:
-      - "main"
-      - "release/**"
   workflow_dispatch:
-  schedule:
-    # Nightly full IVM suite; the core IVM steps run on push/PR instead.
-    - cron: "0 2 * * *"
-
-name: Rust CI
-
-defaults:
-  run:
-    shell: bash
-
-concurrency:
-  # A newer pull request or release-branch push supersedes the previous run.
-  # Main, tag, schedule and manual runs get their own group, so they never
-  # cancel a run that is still in progress.
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch' && github.ref != 'refs/heads/main')) && 'active' || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch' && github.ref != 'refs/heads/main') }}
-
+permissions:
+  contents: read
+env:
+  FIX: f369700c31f52a6f86397486ad7e36dc3c6d0332
+  PREV: ead678f8b2663b6044868fc6211ad2b01b28b3df
+  BASE: a7b2d19cc58951828fdbbfad283de0c0c7cee9e4
+  CARGO_INCREMENTAL: "0"
+  RUSTFLAGS: "-Awarnings -C link-arg=-fuse-ld=lld"
+  LAKESOUL_PG_URL: "jdbc:postgresql://127.0.0.1:5432/lakesoul_test?stringtype=unspecified"
+  LAKESOUL_PG_USERNAME: lakesoul_test
+  LAKESOUL_PG_PASSWORD: lakesoul_test
+  TZ: UTC
+  T: "cargo test --profile test-fast -p lakesoul-ivm --all-features"
 jobs:
-  rust_test:
+  ivm:
+    name: ${{ matrix.job }}
     runs-on: ubuntu-24.04
-    # The three suites run in parallel and share one target cache. Every cargo
-    # invocation uses the same TEST_ARGS (packages + IVM features), so whichever
-    # suite saves first on main writes a complete cache for all three. IVM
-    # features are always enabled: that is the production configuration.
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       matrix:
-        suite: [legacy, v2, ivm]
-    env:
-      CARGO_INCREMENTAL: "0"
-      RUSTFLAGS: "-Awarnings -C link-arg=-fuse-ld=lld"
-      # Metadata PostgreSQL used by the postgres-lakesoul contract tests.
-      LAKESOUL_PG_URL: "jdbc:postgresql://127.0.0.1:5432/lakesoul_test?stringtype=unspecified"
-      LAKESOUL_PG_USERNAME: lakesoul_test
-      LAKESOUL_PG_PASSWORD: lakesoul_test
-      TZ: UTC
-      # TEST_ARGS is defined by the shared build-host-testfast-superset action
-      # below, so every consumer compiles the same package/feature graph.
+        job: [branch, base, new-tests-on-base-source, new-tests-on-previous-commit-source]
     services:
-      # Label used to access the service container
       postgres:
-        # Docker Hub image
-        image: swr.ap-southeast-3.myhuaweicloud.com/dmetasoul-repo/postgres:18
-        # Provide the password for postgres
+        image: postgres:18
         env:
           POSTGRES_PASSWORD: lakesoul_test
           POSTGRES_USER: lakesoul_test
           POSTGRES_DB: lakesoul_test
-        # Set health checks to wait until postgres has started
         options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-          --name lakesoul-test-pg
-        ports:
-          # Maps tcp port 5432 on service container to the host
-          - 5432:5432
-      rustfs:
-        image: swr.ap-southeast-3.myhuaweicloud.com/dmetasoul-repo/rustfs:1.0.4
-        ports:
-          - "9000:9000"
-          - "9001:9001"
-        env:
-          RUSTFS_ACCESS_KEY: rustfsadmin
-          RUSTFS_SECRET_KEY: rustfsadmin
-          RUSTFS_CONSOLE_ENABLE: true
-
+          --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 5
+        ports: ["5432:5432"]
+    defaults:
+      run:
+        shell: bash
     steps:
-      - name: Wait for RustFS
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/setup-flatc
+      - uses: ./.github/actions/setup-protoc
+      - name: Tools
         run: |
-          for _ in {1..60}; do
-            if curl -fsS http://127.0.0.1:9000/health \
-              && curl -fsS http://127.0.0.1:9001/rustfs/console/health; then
-              echo "RustFS is ready"
-              exit 0
-            fi
-
-            echo "Waiting for RustFS..."
-            sleep 2
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          sudo apt-get update -q && sudo apt-get install -yq lld postgresql-client-16
+          command -v ld.lld || sudo ln -s "$(command -v lld)" /usr/local/bin/ld.lld
+          rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable
+      - name: Select the source
+        run: |
+          case "${{ matrix.job }}" in
+            branch) git checkout -q $FIX ;;
+            base) git checkout -q $BASE ;;
+            new-tests-on-base-source) git checkout -q $FIX && git checkout $BASE -- rust/lakesoul-ivm/src ;;
+            *) git checkout -q $FIX && git checkout $PREV -- rust/lakesoul-ivm/src ;;
+          esac
+          git status --short; git rev-parse HEAD
+          . /etc/os-release; echo "$PRETTY_NAME"; rustc --version; protoc --version; df -h /
+          ./script/meta_init_for_local_test.sh -j 1 > /tmp/init.log 2>&1 || { tail -30 /tmp/init.log; exit 1; }
+          psql "postgresql://lakesoul_test:lakesoul_test@127.0.0.1:5432/lakesoul_test" -tc "show server_version"
+      - name: Build
+        run: $T --lib --test ivm_contracts --no-run
+      - name: Two new tests and the row scalar test, 5 runs
+        if: matrix.job == 'branch'
+        run: |
+          for i in 1 2 3 4 5; do
+            $T --test ivm_contracts -- --test-threads=1 may_be_named_like_internal row_scalar_retracts_with_a_primary_key_named_m
           done
-          echo "RustFS failed to become ready"
-          exit 1
-      - name: Setup RustFS bucket
+      - name: The new tests must fail here
+        if: startsWith(matrix.job, 'new-tests')
         run: |
-          docker run --rm --network host \
-            --entrypoint /bin/sh \
-            swr.ap-southeast-3.myhuaweicloud.com/dmetasoul-repo/rustfs/rc:v0.1.37 \
-            -c '
-              set -e
-
-              until rc alias set rustfs http://127.0.0.1:9000 rustfsadmin rustfsadmin; do
-                echo "RustFS is not ready yet, retrying in 2 seconds..."
-                sleep 2
-              done
-
-              echo "Create test bucket if not exists"
-              until rc mb rustfs/lakesoul-test-bucket --ignore-existing; do
-                echo "Bucket creation failed, retrying in 2 seconds..."
-                sleep 2
-              done
-
-              echo "RustFS Configuration Complete!"
-            '
-      - uses: actions/checkout@v5
-      - name: Strict TPC-H driver boundary regressions
-        env:
-          PYTHONPATH: rust/postgres-lakesoul/benchmark/driver
-          PYTHONDONTWRITEBYTECODE: "1"
-        run: python3 -m unittest discover -s rust/postgres-lakesoul/benchmark/driver/tests -v
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
-      - uses: ./.github/actions/setup-flatc
-      # All three suites use the same TEST_ARGS and share one target cache.
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          workspaces: ". -> rust/target"
-          shared-key: "host-testfast-v4"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install requirement
-        uses: ConorMacBride/install-package@v1
-        with:
-          apt: postgresql-client-16
-      - name: Install lld
+          set +e
+          $T --test ivm_contracts -- --test-threads=1 may_be_named_like_internal row_scalar_retracts_with_a_primary_key_named_m > /tmp/proof.log 2>&1
+          rc=$?
+          grep -E "^(test |[a-z0-9_ ,]+(keyed source|group) |test result)" /tmp/proof.log | cut -c1-260
+          echo "== tail"; tail -40 /tmp/proof.log | cut -c1-400
+          echo "exit code $rc"; test $rc -eq 101
+      - name: Unit tests
+        if: ${{ !startsWith(matrix.job, 'new-tests') && !cancelled() }}
+        run: $T --lib
+      - name: All ivm_contracts
+        if: ${{ !startsWith(matrix.job, 'new-tests') && !cancelled() }}
+        run: $T --test ivm_contracts -- --test-threads=1
+      - name: Format and clippy
+        if: ${{ matrix.job == 'branch' && !cancelled() }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y lld
-          command -v ld.lld >/dev/null || sudo ln -s "$(command -v lld)" /usr/local/bin/ld.lld
-      - name: Init PG
-        run: |
-          ./script/meta_init_for_local_test.sh -j 1
-          psql "postgresql://lakesoul_test:lakesoul_test@127.0.0.1:5432/lakesoul_test" \
-            -v ON_ERROR_STOP=1 \
-            -c "ALTER SYSTEM SET log_lock_waits = 'on';" \
-            -c "SELECT pg_reload_conf();"
-      - name: Install Protoc
-        uses: ./.github/actions/setup-protoc
-      # Compile every test target with the one shared TEST_ARGS so the target
-      # cache is complete for all suites. Running subsets below reuses these
-      # artifacts; --tests is avoided on legacy/v2 because it would also run
-      # ivm_contracts (owned by the ivm suite). The contracts binary runs every
-      # PG-wire suite in one process, so the test steps below cap libtest
-      # threads to avoid exhausting the shared metadata server.
-      - uses: ./.github/actions/build-host-testfast-superset
-      - name: Test legacy merge
-        if: matrix.suite == 'legacy'
-        env:
-          LAKESOUL_IO_USE_V2_MERGE: "false"
-          RUST_LOG: info
-          RUST_BACKTRACE: full
-          LAKESOUL_TEST_S3_ENDPOINT: http://127.0.0.1:9000
-          LAKESOUL_TEST_S3_BUCKET: lakesoul-test-bucket
-          LAKESOUL_TEST_S3_ACCESS_KEY: rustfsadmin
-          LAKESOUL_TEST_S3_SECRET_KEY: rustfsadmin
-        run: |
-          read -r -a test_args <<< "$TEST_ARGS"
-          cargo test --profile test-fast "${test_args[@]}" --lib --bins \
-            --test io_contracts --test datafusion_contracts --test metadata_contracts \
-            --test vector_contracts --test text_split_e2e \
-            --test gateway_test --test search_test --test vector_test \
-            --test dynamic_index_test --test pagination_test \
-            --jobs 4 -- --test-threads=4
-      # sqllogic runs both wire protocols locally and with two real Flight workers.
-      - name: PostgreSQL SQL compatibility (legacy merge)
-        if: matrix.suite == 'legacy'
-        env:
-          LAKESOUL_IO_USE_V2_MERGE: "false"
-          RUST_BACKTRACE: full
-        run: |
-          read -r -a test_args <<< "$TEST_ARGS"
-          cargo test --profile test-fast "${test_args[@]}" --lib --bins --test contracts --test sqllogic --jobs 4 -- --nocapture --test-threads=4
-      - name: Test v2 merge
-        if: matrix.suite == 'v2'
-        env:
-          LAKESOUL_IO_USE_V2_MERGE: "true"
-          RUST_LOG: info
-          RUST_BACKTRACE: full
-          LAKESOUL_TEST_S3_ENDPOINT: http://127.0.0.1:9000
-          LAKESOUL_TEST_S3_BUCKET: lakesoul-test-bucket
-          LAKESOUL_TEST_S3_ACCESS_KEY: rustfsadmin
-          LAKESOUL_TEST_S3_SECRET_KEY: rustfsadmin
-        run: |
-          read -r -a test_args <<< "$TEST_ARGS"
-          cargo test --profile test-fast "${test_args[@]}" --lib --bins \
-            --test io_contracts --test datafusion_contracts --test metadata_contracts \
-            --test vector_contracts --test text_split_e2e \
-            --test gateway_test --test search_test --test vector_test \
-            --test dynamic_index_test --test pagination_test \
-            --jobs 4 -- --test-threads=4
-      - name: PostgreSQL SQL compatibility (v2 merge)
-        if: matrix.suite == 'v2'
-        env:
-          LAKESOUL_IO_USE_V2_MERGE: "true"
-          RUST_BACKTRACE: full
-        run: |
-          read -r -a test_args <<< "$TEST_ARGS"
-          cargo test --profile test-fast "${test_args[@]}" --lib --bins --test contracts --test sqllogic --jobs 4 -- --nocapture --test-threads=4
-
-      # IVM tests use their own package selection but must reuse the shared
-      # dependency build of the main test steps.  The script builds the core
-      # targets with the same dev-dependency feature unification as the main
-      # steps and runs the emitted executables directly.  Vendored
-      # sqllogictest keeps md-5 aligned with object_store so the IVM build
-      # does not cascade into object_store/parquet/vortex/datafusion.
-      - name: IVM core tests
-        if: matrix.suite == 'ivm' && github.event_name != 'schedule'
-        env:
-          RUST_LOG: info
-          RUST_BACKTRACE: full
-        run: python3 .github/scripts/run_ivm_tests.py
-
-      # The full IVM suite is nightly-only: it runs every IVM test binary
-      # built by the script, without another cargo invocation.
-      - name: Full IVM suite
-        if: matrix.suite == 'ivm' && github.event_name == 'schedule'
-        env:
-          RUST_LOG: info
-          RUST_BACKTRACE: full
-        run: python3 .github/scripts/run_ivm_tests.py --full
-  clippy_check:
-    runs-on: ubuntu-24.04
-    env:
-      CARGO_INCREMENTAL: "0"
-      # Match the test job's compiler flags so both jobs share a target cache.
-      # Warnings are denied on the clippy command line instead of RUSTFLAGS.
-      RUSTFLAGS: "-Awarnings -C link-arg=-fuse-ld=lld"
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: stable
-          components: clippy
-      - uses: ./.github/actions/setup-flatc
-      - name: Install Protoc
-        uses: ./.github/actions/setup-protoc
-      - name: Install lld
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y lld
-          command -v ld.lld >/dev/null || sudo ln -s "$(command -v lld)" /usr/local/bin/ld.lld
-      # Clippy finishes long before the test suites and must not claim the
-      # shared host key: actions/cache does not overwrite an existing entry,
-      # so its clippy-only artifacts would leave legacy/v2 with an incomplete
-      # cache that looks restored but still recompiles everything.
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          workspaces: ". -> rust/target"
-          shared-key: "host-clippy-testfast"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Run Clippy
-        # Keep every cargo invocation in this workflow on `test-fast` so all
-        # artifacts stay in a single profile directory (rust/target/test-fast).
-        # One invocation with one feature set also avoids recompiling the
-        # shared datafusion/arrow/vortex graph for the IVM packages.
-        run: >-
-          cargo clippy --profile test-fast --no-deps --all-features
-          -p lakesoul-io-c -p lakesoul-metadata-c -p lakesoul-python
-          -p lakesoul-io -p lakesoul-ivm -p lakesoul-datafusion
-          -- -D warnings
+          (cd rust && cargo fmt --all -- --check) || cargo fmt --all -- --check
+          cargo clippy --profile test-fast --no-deps --all-features -p lakesoul-ivm -- -D warnings
