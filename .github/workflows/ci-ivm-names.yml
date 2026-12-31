@@ -1,0 +1,70 @@
+# SPDX-FileCopyrightText: 2026 LakeSoul Contributors
+#
+# SPDX-License-Identifier: Apache-2.0
+name: IVM names, with and without the fix
+on: {push: {branches: [ci/ivm-names]}}
+permissions: {contents: read}
+jobs:
+  ivm:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - {name: this branch, kind: branch, src: f2b094025d2a044942faa43dced09e0e4982d15b}
+        - {name: new tests with the source of main, kind: proof, src: a7b2d19cc58951828fdbbfad283de0c0c7cee9e4}
+        - {name: new tests with the first two commits, kind: proof, src: ead678f8b2663b6044868fc6211ad2b01b28b3df}
+        - {name: main, kind: base, src: a7b2d19cc58951828fdbbfad283de0c0c7cee9e4}
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTFLAGS: "-Awarnings -C link-arg=-fuse-ld=lld"
+      LAKESOUL_PG_URL: "jdbc:postgresql://127.0.0.1:5432/lakesoul_test?stringtype=unspecified"
+      LAKESOUL_PG_USERNAME: lakesoul_test
+      LAKESOUL_PG_PASSWORD: lakesoul_test
+      TZ: UTC
+      NEW: may_be_named_like_internal row_scalar_retracts_with_a_primary_key_named_m
+    services:
+      postgres:
+        image: postgres:18
+        env: {POSTGRES_PASSWORD: lakesoul_test, POSTGRES_USER: lakesoul_test, POSTGRES_DB: lakesoul_test}
+        options: >-
+          --health-cmd pg_isready --health-interval 10s --health-timeout 5s --health-retries 5 --name lakesoul-test-pg
+        ports: ["5432:5432"]
+    steps:
+    - uses: actions/checkout@v5
+      with: {fetch-depth: 0}
+    - uses: dtolnay/rust-toolchain@master
+      with: {toolchain: stable, components: "rustfmt, clippy"}
+    - uses: ./.github/actions/setup-flatc
+    - uses: ./.github/actions/setup-protoc
+    - run: |
+        sudo apt-get update -q; sudo apt-get install -y -q lld postgresql-client-16
+        command -v ld.lld >/dev/null || sudo ln -s "$(command -v lld)" /usr/local/bin/ld.lld
+        ./script/meta_init_for_local_test.sh -j 1
+    - name: Take the source for this job
+      run: |
+        if [ "${{ matrix.kind }}" = proof ]; then git checkout ${{ matrix.src }} -- rust/lakesoul-ivm/src; else git checkout ${{ matrix.src }}; fi
+        git status --short; git log --oneline -1
+    - name: Format and clippy
+      if: matrix.kind == 'branch'
+      run: cargo fmt --all -- --check && cargo clippy --profile test-fast --no-deps --all-features -p lakesoul-ivm --tests -- -D warnings
+    - name: Compile
+      if: always()
+      run: cargo test --profile test-fast -p lakesoul-ivm --all-features --lib --test ivm_contracts --no-run
+    - name: New tests, 5 times
+      if: always() && matrix.kind == 'branch'
+      run: for i in 1 2 3 4 5; do cargo test --profile test-fast -p lakesoul-ivm --all-features --test ivm_contracts -- --test-threads=1 $NEW || exit 1; done
+    - name: New tests must fail
+      if: matrix.kind == 'proof'
+      run: |
+        set +e; cargo test --profile test-fast -p lakesoul-ivm --all-features --test ivm_contracts -- --test-threads=1 $NEW > /tmp/proof.log 2>&1; rc=$?
+        cat /tmp/proof.log; echo "exit code $rc"
+        grep -q '^test result: FAILED. 0 passed; 3 failed' /tmp/proof.log
+    - name: All IVM contract tests
+      if: always() && matrix.kind != 'proof'
+      run: cargo test --profile test-fast -p lakesoul-ivm --all-features --test ivm_contracts -- --test-threads=1
+    - name: Unit tests
+      if: always() && matrix.kind != 'proof'
+      run: cargo test --profile test-fast -p lakesoul-ivm --all-features --lib
